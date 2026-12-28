@@ -1,0 +1,5 @@
+query Search($query: String!) {
+  search(type: REPOSITORY, query: $query, first: 20) {
+    nodes { ... on Repository { nameWithOwner description pushedAt } }
+  }
+}

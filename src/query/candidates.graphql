@@ -1,0 +1,15 @@
+query Candidates($cursor: String) {
+  viewer {
+    repositories(
+      first: 100
+      after: $cursor
+      isArchived: false
+      affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]
+      ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]
+      orderBy: { field: PUSHED_AT, direction: DESC }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes { nameWithOwner description pushedAt }
+    }
+  }
+}

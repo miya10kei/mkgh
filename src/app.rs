@@ -1,0 +1,739 @@
+use std::{collections::HashMap, process::Stdio};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::{
+    fetch::{Request, RunsKey, Selection, Source, Update},
+    github::RepoList,
+    model::{Candidate, PullRequest, Repo, Run, Target},
+    page::Page,
+};
+
+const PAGE: isize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Repos,
+    Pulls,
+    Runs,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Quit,
+    Refresh,
+    /// 登録と解除を切り替える
+    Toggle(String),
+    Open(String),
+    Copy(String),
+}
+
+/// 登録するリポジトリを探す画面
+#[derive(Default)]
+pub struct Finder {
+    pub text: String,
+    pub cursor: usize,
+    /// GitHub全体から見つかったもの
+    found: Vec<Candidate>,
+}
+
+/// 一覧の選択は、更新で並びが変わっても追えるよう、位置でなく名前や番号で持つ
+pub struct App {
+    pub focus: Panel,
+    pub names: Vec<String>,
+    pub repos: Option<Vec<Repo>>,
+    pub other_reviews: usize,
+    pub repo: Option<String>,
+    pub pull: Option<u64>,
+    pub run: Option<u64>,
+    /// `Panel`の順の絞り込み
+    pub filters: [String; 3],
+    pub is_typing: bool,
+    pub is_help_open: bool,
+    /// 開いている詳細画面。末尾が表示中のもの
+    pub pages: Vec<Page>,
+    pub finder: Option<Finder>,
+    pub failure: Option<(Source, String)>,
+    pub notice: Option<String>,
+    /// 狭い画面で一覧だけを出している間は`false`になり、詳細を取得しない
+    pub is_detail_visible: bool,
+    candidates: Vec<Candidate>,
+    pulls: HashMap<String, Vec<PullRequest>>,
+    runs: HashMap<RunsKey, Vec<Run>>,
+    sent_selection: Option<Selection>,
+    sent_target: Option<Target>,
+    sent_find: Option<String>,
+}
+
+impl App {
+    /// 登録がなければ、最初に登録の画面を開く
+    pub fn new(names: Vec<String>) -> Self {
+        Self {
+            focus: Panel::Repos,
+            finder: names.is_empty().then(Finder::default),
+            repos: names.is_empty().then(Vec::new),
+            names,
+            other_reviews: 0,
+            repo: None,
+            pull: None,
+            run: None,
+            filters: Default::default(),
+            is_typing: false,
+            is_help_open: false,
+            pages: Vec::new(),
+            failure: None,
+            notice: None,
+            is_detail_visible: false,
+            candidates: Vec::new(),
+            pulls: HashMap::new(),
+            runs: HashMap::new(),
+            sent_selection: None,
+            sent_target: None,
+            sent_find: None,
+        }
+    }
+
+    pub fn filter(&self, panel: Panel) -> &str {
+        &self.filters[panel as usize]
+    }
+
+    pub fn visible_repos(&self) -> Option<Vec<&Repo>> {
+        let filter = self.filter(Panel::Repos);
+        let repos = self.repos.as_ref()?.iter();
+        Some(
+            repos
+                .filter(|repo| matches(filter, &[&repo.name]))
+                .collect(),
+        )
+    }
+
+    pub fn selected_repo(&self) -> Option<&Repo> {
+        let name = self.repo.as_ref()?;
+        self.repos.as_ref()?.iter().find(|repo| repo.name == *name)
+    }
+
+    /// 自分のPR、自分へのレビュー依頼、その他、マージ済みの順。それぞれの中は新しい順
+    pub fn visible_pulls(&self) -> Option<Vec<&PullRequest>> {
+        let filter = self.filter(Panel::Pulls);
+        let mut pulls: Vec<_> = self
+            .pulls
+            .get(self.repo.as_ref()?)?
+            .iter()
+            .filter(|pull| {
+                let number = format!("#{}", pull.key.number);
+                matches(
+                    filter,
+                    &[&pull.title, &pull.author, &pull.key.branch, &number],
+                )
+            })
+            .collect();
+        pulls.sort_by_key(|pull| match &pull.key.merge {
+            Some(merge) => (true, false, false, -merge.at),
+            None => (
+                false,
+                !pull.is_mine,
+                !self.is_review_requested(pull),
+                -pull.updated_at,
+            ),
+        });
+        Some(pulls)
+    }
+
+    pub fn is_review_requested(&self, pull: &PullRequest) -> bool {
+        self.selected_repo()
+            .is_some_and(|repo| repo.review_requests.contains(&pull.key.number))
+    }
+
+    pub fn selected_pull(&self) -> Option<&PullRequest> {
+        let pulls = self.pulls.get(self.repo.as_ref()?)?;
+        pulls.iter().find(|pull| Some(pull.key.number) == self.pull)
+    }
+
+    /// PRを選んでいる間は、そのPRの実行だけ
+    pub fn visible_runs(&self) -> Option<Vec<&Run>> {
+        let filter = self.filter(Panel::Runs);
+        let runs = self.runs.get(&(self.repo.clone()?, self.pull))?.iter();
+        Some(
+            runs.filter(|run| {
+                let fields = [&run.workflow, &run.title, &run.branch, &run.actor];
+                matches(filter, &fields.map(String::as_str))
+            })
+            .collect(),
+        )
+    }
+
+    /// 自分が読めるリポジトリを先に、GitHub全体から見つかったものを後に並べる
+    pub fn found(&self) -> Vec<&Candidate> {
+        let Some(finder) = &self.finder else {
+            return Vec::new();
+        };
+        let mut found: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|candidate| matches(&finder.text, &[&candidate.name]))
+            .collect();
+        for candidate in &finder.found {
+            if !found.iter().any(|other| other.name == candidate.name) {
+                found.push(candidate);
+            }
+        }
+        found
+    }
+
+    pub fn on_names(&mut self, names: Vec<String>) {
+        if let Some(repos) = &mut self.repos {
+            repos.retain(|repo| names.contains(&repo.name));
+        }
+        self.names = names;
+        self.keep_repo_visible();
+    }
+
+    pub fn has_visible_active_run(&self) -> bool {
+        if let Some(page) = self.pages.last() {
+            return page.is_active();
+        }
+        let runs = self
+            .is_detail_visible
+            .then(|| self.visible_runs())
+            .flatten();
+        runs.is_some_and(|runs| runs.iter().any(|run| run.status.is_active()))
+    }
+
+    pub fn on_update(&mut self, update: Update) {
+        let source = match update {
+            Update::Repos(list) => {
+                let RepoList {
+                    mut repos,
+                    other_reviews,
+                } = list;
+                // 取得中に登録を解除したものを戻さない
+                repos.retain(|repo| self.names.contains(&repo.name));
+                self.repos = Some(repos);
+                self.other_reviews = other_reviews;
+                self.keep_repo_visible();
+                Source::Repos
+            }
+            Update::Pulls(repo, pulls) => {
+                self.pulls.insert(repo, pulls);
+                if self.selected_pull().is_none() {
+                    self.pull = None;
+                }
+                Source::Pulls
+            }
+            Update::Runs(key, runs) => {
+                self.runs.insert(key, runs);
+                Source::Runs
+            }
+            Update::Detail(target, detail) => {
+                if let Some(page) = self.pages.iter_mut().find(|page| page.target == target) {
+                    page.on_detail(*detail);
+                }
+                Source::Detail
+            }
+            Update::Log(job, lines) => {
+                if let Some(page) = self.pages.iter_mut().find(|page| page.log_job == Some(job)) {
+                    page.log = Some(lines);
+                }
+                Source::Log
+            }
+            Update::Candidates(candidates) => {
+                self.candidates.extend(candidates);
+                Source::Candidates
+            }
+            Update::Found(text, candidates) => {
+                if let Some(finder) = &mut self.finder
+                    && finder.text == text
+                {
+                    finder.found = candidates;
+                }
+                Source::Search
+            }
+            Update::Failed(source, error) => {
+                self.failure = Some((source, error.to_string()));
+                return;
+            }
+        };
+        if self
+            .failure
+            .as_ref()
+            .is_some_and(|(failed, _)| *failed == source)
+        {
+            self.failure = None;
+        }
+    }
+
+    /// 前回から変わった表示範囲を、取得側に伝える
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        let mut requests = Vec::new();
+        let selection = self
+            .repo
+            .clone()
+            .filter(|_| self.is_detail_visible && self.pages.is_empty())
+            .map(|repo| Selection {
+                repo,
+                pull: self.selected_pull().map(|pull| pull.key.clone()),
+            });
+        if selection != self.sent_selection {
+            self.sent_selection.clone_from(&selection);
+            requests.push(Request::Select(selection));
+        }
+        let target = self.pages.last().map(|page| page.target.clone());
+        if target != self.sent_target {
+            self.sent_target.clone_from(&target);
+            requests.push(Request::OpenDetail(target));
+        }
+        if let Some(page) = self.pages.last_mut()
+            && let Some((repo, job)) = page.take_log_request()
+        {
+            requests.push(Request::OpenLog(repo, job));
+        }
+        let text = self.finder.as_ref().map(|finder| finder.text.clone());
+        if text != self.sent_find {
+            self.sent_find.clone_from(&text);
+            requests.push(Request::Find(text));
+        }
+        requests
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<Command> {
+        self.notice = None;
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return (key.code == KeyCode::Char('c')).then_some(Command::Quit);
+        }
+        if self.is_typing {
+            self.type_filter(key.code);
+            return None;
+        }
+        if self.finder.is_some() {
+            return self.on_finder_key(key.code);
+        }
+        if self.is_help_open {
+            self.is_help_open = false;
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('q') => return Some(Command::Quit),
+            KeyCode::Char('r') => return Some(Command::Refresh),
+            KeyCode::Char('o') => return self.selected_url().map(Command::Open),
+            KeyCode::Char('y') => return self.selected_url().map(Command::Copy),
+            KeyCode::Char('?') => self.is_help_open = true,
+            _ if !self.pages.is_empty() => self.on_page_key(key.code),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
+            KeyCode::PageUp => self.move_cursor(-PAGE),
+            KeyCode::PageDown => self.move_cursor(PAGE),
+            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.move_cursor(isize::MAX),
+            KeyCode::Char('/') => self.is_typing = true,
+            KeyCode::Char('a') => self.finder = Some(Finder::default()),
+            KeyCode::Char('D') if self.focus == Panel::Repos => {
+                let name = self.repo.clone()?;
+                self.notice = Some(format!(
+                    "{name} の登録を解除しました（aキーで登録し直せます）"
+                ));
+                return Some(Command::Toggle(name));
+            }
+            KeyCode::Tab => self.focus_next(1),
+            KeyCode::BackTab => self.focus_next(2),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter(),
+            KeyCode::Left | KeyCode::Char('h') => self.focus = Panel::Repos,
+            KeyCode::Esc => self.back(),
+            _ => {}
+        }
+        None
+    }
+
+    fn on_page_key(&mut self, code: KeyCode) {
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => page.move_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') => page.move_cursor(1),
+            KeyCode::Home | KeyCode::Char('g') => page.move_cursor(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => page.move_cursor(isize::MAX),
+            KeyCode::PageUp => page.scroll = page.scroll.saturating_sub(PAGE as usize),
+            KeyCode::PageDown => page.scroll += PAGE as usize,
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(next) = page.enter() {
+                    self.pages.push(next);
+                }
+            }
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                self.pages.pop();
+                let is_detail = |source| matches!(source, Source::Detail | Source::Log);
+                self.failure.take_if(|(source, _)| is_detail(*source));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_finder_key(&mut self, code: KeyCode) -> Option<Command> {
+        let count = self.found().len();
+        let finder = self.finder.as_mut()?;
+        let step = match code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -PAGE,
+            KeyCode::PageDown => PAGE,
+            KeyCode::Enter => {
+                let cursor = finder.cursor;
+                let name = self.found().get(cursor)?.name.clone();
+                return Some(Command::Toggle(name));
+            }
+            KeyCode::Esc => {
+                self.finder = None;
+                let is_finding = |source| matches!(source, Source::Search | Source::Candidates);
+                self.failure.take_if(|(source, _)| is_finding(*source));
+                return None;
+            }
+            KeyCode::Char(character) => {
+                finder.text.push(character);
+                0
+            }
+            KeyCode::Backspace => {
+                finder.text.pop();
+                0
+            }
+            _ => return None,
+        };
+        finder.cursor = match step {
+            0 => 0,
+            step => moved(Some(finder.cursor), step, count).unwrap_or(0),
+        };
+        if step == 0 {
+            finder.found.clear();
+        }
+        None
+    }
+
+    fn type_filter(&mut self, code: KeyCode) {
+        let filter = &mut self.filters[self.focus as usize];
+        match code {
+            KeyCode::Char(character) => filter.push(character),
+            KeyCode::Backspace => {
+                filter.pop();
+            }
+            KeyCode::Enter => self.is_typing = false,
+            KeyCode::Esc => {
+                filter.clear();
+                self.is_typing = false;
+            }
+            _ => {}
+        }
+        if self.focus == Panel::Repos {
+            self.keep_repo_visible();
+        }
+    }
+
+    fn focus_next(&mut self, step: usize) {
+        const PANELS: [Panel; 3] = [Panel::Repos, Panel::Pulls, Panel::Runs];
+        if self.repo.is_some() {
+            self.focus = PANELS[(self.focus as usize + step) % PANELS.len()];
+        }
+    }
+
+    fn enter(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        match self.focus {
+            Panel::Repos => self.focus = Panel::Pulls,
+            Panel::Pulls => match self.selected_pull() {
+                Some(pull) => {
+                    let title = format!("PR #{}", pull.key.number);
+                    let target = Target::PullRequest {
+                        repo,
+                        number: pull.key.number,
+                    };
+                    self.pages.push(Page::new(target, title, pull.url.clone()));
+                }
+                None => self.move_cursor(1),
+            },
+            Panel::Runs => match self.selected_run() {
+                Some(run) => self.pages.push(Page::for_run(repo, run)),
+                None => self.move_cursor(1),
+            },
+        }
+    }
+
+    /// 絞り込み、PRとの連動、詳細の順に1段ずつ戻る
+    fn back(&mut self) {
+        let filter = &mut self.filters[self.focus as usize];
+        if !filter.is_empty() {
+            filter.clear();
+        } else if self.pull.is_some() {
+            self.select_pull(None);
+        } else {
+            self.focus = Panel::Repos;
+        }
+    }
+
+    fn selected_run(&self) -> Option<&Run> {
+        let runs = self.visible_runs()?;
+        runs.into_iter().find(|run| Some(run.id) == self.run)
+    }
+
+    fn selected_url(&self) -> Option<String> {
+        if let Some(page) = self.pages.last() {
+            return Some(page.selected_url());
+        }
+        let repo = self.selected_repo()?;
+        Some(match self.focus {
+            Panel::Repos => repo.url.clone(),
+            Panel::Pulls => match self.selected_pull() {
+                Some(pull) => pull.url.clone(),
+                None => format!("{}/pulls", repo.url),
+            },
+            Panel::Runs => match self.selected_run() {
+                Some(run) => run.url.clone(),
+                None => format!("{}/actions", repo.url),
+            },
+        })
+    }
+
+    fn move_cursor(&mut self, step: isize) {
+        match self.focus {
+            Panel::Repos => {
+                let names: Vec<_> = self
+                    .visible_repos()
+                    .into_iter()
+                    .flatten()
+                    .map(|repo| repo.name.clone())
+                    .collect();
+                let current = names
+                    .iter()
+                    .position(|name| Some(name) == self.repo.as_ref());
+                let next = moved(current, step, names.len());
+                self.select_repo(next.map(|index| names[index].clone()));
+            }
+            Panel::Pulls => {
+                let numbers: Vec<_> = self
+                    .visible_pulls()
+                    .into_iter()
+                    .flatten()
+                    .map(|pull| pull.key.number)
+                    .collect();
+                self.select_pull(moved_id(&numbers, self.pull, step));
+            }
+            Panel::Runs => {
+                let ids: Vec<_> = self
+                    .visible_runs()
+                    .into_iter()
+                    .flatten()
+                    .map(|run| run.id)
+                    .collect();
+                self.run = moved_id(&ids, self.run, step);
+            }
+        }
+    }
+
+    fn select_repo(&mut self, name: Option<String>) {
+        if self.repo != name {
+            self.repo = name;
+            self.filters[Panel::Pulls as usize].clear();
+            self.select_pull(None);
+        }
+    }
+
+    fn select_pull(&mut self, number: Option<u64>) {
+        if self.pull != number {
+            self.filters[Panel::Runs as usize].clear();
+        }
+        self.pull = number;
+        self.run = None;
+    }
+
+    fn keep_repo_visible(&mut self) {
+        let repos = self.visible_repos().unwrap_or_default();
+        if !repos
+            .iter()
+            .any(|repo| Some(&repo.name) == self.repo.as_ref())
+        {
+            let first = repos.first().map(|repo| repo.name.clone());
+            self.select_repo(first);
+        }
+    }
+}
+
+fn matches(filter: &str, fields: &[&str]) -> bool {
+    let filter = filter.to_lowercase();
+    fields
+        .iter()
+        .any(|field| field.to_lowercase().contains(&filter))
+}
+
+pub fn moved(current: Option<usize>, step: isize, count: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(match current {
+        Some(current) => current.saturating_add_signed(step).min(last),
+        None if step == isize::MAX => last,
+        None => 0,
+    })
+}
+
+fn moved_id(ids: &[u64], current: Option<u64>, step: isize) -> Option<u64> {
+    let current = ids.iter().position(|id| Some(*id) == current);
+    moved(current, step, ids.len()).map(|index| ids[index])
+}
+
+/// ブラウザで開く。画面を乱さないよう出力は捨て、終わるまで待って成否を返す
+pub fn open_url(url: &str) -> bool {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let is_web = url.starts_with("https://") || url.starts_with("http://");
+    is_web
+        && std::process::Command::new(opener)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Checks, Merge, PullKey};
+
+    fn repo(name: &str) -> Repo {
+        Repo {
+            name: name.into(),
+            is_missing: false,
+            url: format!("https://github.com/{name}"),
+            pushed_at: 0,
+            open_pulls: 0,
+            status: None,
+            my_pulls: 0,
+            my_status: None,
+            review_requests: vec![3],
+        }
+    }
+
+    fn pull(number: u64, is_mine: bool, merged_at: Option<i64>) -> PullRequest {
+        PullRequest {
+            key: PullKey {
+                number,
+                branch: format!("branch-{number}"),
+                head_repo: None,
+                head_sha: String::new(),
+                created_at: 0,
+                merge: merged_at.map(|at| Merge {
+                    sha: "merge".into(),
+                    at,
+                }),
+            },
+            title: format!("title {number}"),
+            url: format!("https://github.com/me/a/pull/{number}"),
+            author: "alice".into(),
+            is_mine,
+            is_draft: false,
+            is_conflicting: false,
+            review: None,
+            checks: Checks::default(),
+            updated_at: 0,
+        }
+    }
+
+    fn press(app: &mut App, codes: &[KeyCode]) -> Option<Command> {
+        let mut command = None;
+        for code in codes {
+            command = app.on_key((*code).into());
+        }
+        command
+    }
+
+    fn app() -> App {
+        let names = ["me/a", "me/b"].map(String::from);
+        let mut app = App::new(names.to_vec());
+        app.is_detail_visible = true;
+        app.on_update(Update::Repos(RepoList {
+            repos: names.iter().map(|name| repo(name)).collect(),
+            other_reviews: 0,
+        }));
+        let pulls = vec![
+            pull(1, false, None),
+            pull(2, false, Some(10)),
+            pull(3, false, None),
+            pull(4, true, None),
+        ];
+        app.on_update(Update::Pulls("me/a".into(), pulls));
+        app.take_requests();
+        app
+    }
+
+    fn selected_pull(requests: &[Request]) -> Option<u64> {
+        match requests {
+            [Request::Select(Some(selection))] => selection.pull.as_ref().map(|pull| pull.number),
+            requests => panic!("{requests:?}"),
+        }
+    }
+
+    #[test]
+    fn pulls_are_ordered_by_what_i_should_do() {
+        let app = app();
+        let pulls = app.visible_pulls().unwrap();
+        let numbers: Vec<_> = pulls.iter().map(|pull| pull.key.number).collect();
+        assert_eq!(numbers, [4, 3, 1, 2]);
+    }
+
+    #[test]
+    fn runs_follow_the_selected_pull_until_escape() {
+        let mut app = app();
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.take_requests(), []);
+        press(&mut app, &[KeyCode::Down]);
+        assert_eq!(selected_pull(&app.take_requests()), Some(4));
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!(selected_pull(&app.take_requests()), None);
+        assert_eq!(app.focus, Panel::Pulls);
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!(app.focus, Panel::Repos);
+    }
+
+    #[test]
+    fn opening_a_pull_pauses_the_lists() {
+        let mut app = app();
+        press(&mut app, &[KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+        let target = Target::PullRequest {
+            repo: "me/a".into(),
+            number: 4,
+        };
+        assert_eq!(
+            app.take_requests(),
+            [Request::Select(None), Request::OpenDetail(Some(target))]
+        );
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!(app.pull, Some(4));
+        assert!(app.pages.is_empty());
+    }
+
+    #[test]
+    fn removed_repository_does_not_come_back() {
+        let mut app = app();
+        let command = press(&mut app, &[KeyCode::Char('D')]);
+        assert_eq!(command, Some(Command::Toggle("me/a".into())));
+        app.on_names(vec!["me/b".into()]);
+        assert_eq!(app.repo.as_deref(), Some("me/b"));
+        app.on_update(Update::Repos(RepoList {
+            repos: vec![repo("me/a"), repo("me/b")],
+            other_reviews: 0,
+        }));
+        assert_eq!(app.visible_repos().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn typed_letters_filter_instead_of_acting() {
+        let mut app = app();
+        let command = press(&mut app, &[KeyCode::Char('/'), KeyCode::Char('b')]);
+        assert_eq!(command, None);
+        assert_eq!(app.repo.as_deref(), Some("me/b"));
+        assert_eq!(press(&mut app, &[KeyCode::Char('q')]), None);
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!(app.visible_repos().unwrap().len(), 2);
+    }
+}

@@ -1,0 +1,42 @@
+query PullDetail($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      ...Pull
+      mergedAt
+      mergeCommit { oid }
+      body
+      baseRefName
+      additions
+      deletions
+      changedFiles
+      files(first: 100) { nodes { path additions deletions changeType } }
+      latestOpinionatedReviews(first: 50) { nodes { state author { login } } }
+      reviewRequests(first: 50) {
+        nodes {
+          requestedReviewer {
+            ... on User { login }
+            ... on Bot { login }
+            ... on Mannequin { login }
+            ... on Team { login: combinedSlug }
+          }
+        }
+      }
+      head: commits(last: 1) {
+        nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ...Context } } } } }
+      }
+    }
+  }
+}
+
+fragment Context on StatusCheckRollupContext {
+  ... on CheckRun {
+    name
+    status
+    conclusion
+    startedAt
+    completedAt
+    detailsUrl
+    checkSuite { workflowRun { workflow { name } } }
+  }
+  ... on StatusContext { context state targetUrl }
+}
