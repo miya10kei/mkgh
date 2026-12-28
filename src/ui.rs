@@ -20,24 +20,23 @@ const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
 const SELECTED: Color = Color::Indexed(237);
 const LINKED: Color = Color::Magenta;
-/// これより狭いと、リポジトリ一覧と詳細を切り替えて表示する
-const SPLIT_WIDTH: u16 = 100;
-/// これ以上で高さがなければ、3つの一覧を横に並べる
-const COLUMNS_WIDTH: u16 = 150;
+/// 高さがなくても、これ以上の幅があれば、PRとActionsを横に並べる
+const COLUMNS_WIDTH: u16 = 100;
 /// これより低いと、PRとActionsを上下に並べない
 const STACK_HEIGHT: u16 = 14;
-/// 幅が狭くても、これ以上の高さがあれば、3つの一覧を縦に積む
+/// これより高ければ、キーの説明を3行まで折り返す
 const TALL_HEIGHT: u16 = 28;
 /// これより狭い一覧は、高さがあれば1件を2行で表示する
 const TWO_LINE_WIDTH: u16 = 70;
 const TWO_LINE_HEIGHT: u16 = 11;
-const HELP: [(&str, &str); 19] = [
+const HELP: [(&str, &str); 20] = [
     ("↑↓ jk, g G", "移動"),
     ("PgUp PgDn", "10行ずつ移動（詳細では画面のスクロール）"),
-    ("Tab / Shift+Tab", "一覧の切り替え"),
-    ("Enter →", "選択、詳細を開く、項目の開閉"),
-    ("Esc", "絞り込みの解除 → PRの選択解除 → 戻る"),
-    ("←", "リポジトリ一覧へ（詳細では戻る）"),
+    ("Enter →", "リポジトリや詳細を開く、項目の開閉"),
+    ("Esc ←", "1つ前の画面に戻る（絞り込み中は先に解除）"),
+    ("[ ]", "前後のリポジトリへ切り替え"),
+    ("Tab", "PRとActionsの切り替え"),
+    ("Backspace", "PRの選択を解除して、全実行を表示"),
     ("/", "絞り込み"),
     ("a", "リポジトリを探して登録"),
     ("D", "リポジトリの登録を解除"),
@@ -63,22 +62,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(footer_lines.len() as u16),
     ])
     .areas(area);
-    let repo_count = app.visible_repos().map_or(0, |repos| repos.len());
-    let areas = layout(body, app.focus, repo_count);
-    app.is_detail_visible = areas.iter().any(|(panel, _)| *panel != Panel::Repos);
-
     draw_header(frame, app, header);
-    let areas = if let Some(page) = app.pages.last_mut() {
+    if let Some(page) = app.pages.last_mut() {
         page::draw(frame, page, body);
-        Vec::new()
     } else {
-        areas
-    };
-    for (panel, area) in areas {
-        match panel {
-            Panel::Repos => draw_repos(frame, app, area),
-            Panel::Pulls => draw_pulls(frame, app, area),
-            Panel::Runs => draw_runs(frame, app, area),
+        for (panel, area) in layout(body, app.focus) {
+            match panel {
+                Panel::Repos => draw_repos(frame, app, area),
+                Panel::Pulls => draw_pulls(frame, app, area),
+                Panel::Runs => draw_runs(frame, app, area),
+            }
         }
     }
     frame.render_widget(Text::from(footer_lines), footer);
@@ -90,51 +83,34 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn layout(area: Rect, focus: Panel, repo_count: usize) -> Vec<(Panel, Rect)> {
-    if area.width >= COLUMNS_WIDTH && area.height < STACK_HEIGHT {
-        let [repos, pulls, runs] = Layout::horizontal([
-            Constraint::Percentage(30),
-            Constraint::Percentage(36),
-            Constraint::Percentage(34),
-        ])
-        .areas(area);
-        return vec![
-            (Panel::Repos, repos),
-            (Panel::Pulls, pulls),
-            (Panel::Runs, runs),
-        ];
-    }
-    let mut areas = Vec::new();
-    let detail = if area.width >= SPLIT_WIDTH {
-        let [repos, detail] =
-            Layout::horizontal([Constraint::Percentage(38), Constraint::Min(0)]).areas(area);
-        areas.push((Panel::Repos, repos));
-        detail
-    } else if area.height >= TALL_HEIGHT {
-        // 枠と見出しの3行を足した、すべてのリポジトリが収まる高さ。多いときは1/3まで
-        let height = (repo_count.max(1) + 3).min(usize::from(area.height / 3));
-        let [repos, detail] =
-            Layout::vertical([Constraint::Length(height as u16), Constraint::Min(0)]).areas(area);
-        areas.push((Panel::Repos, repos));
-        detail
-    } else if focus == Panel::Repos {
-        return vec![(Panel::Repos, area)];
+fn layout(area: Rect, focus: Panel) -> Vec<(Panel, Rect)> {
+    let halves = [Constraint::Percentage(50); 2];
+    let [pulls, runs] = if focus == Panel::Repos {
+        return vec![(focus, area)];
+    } else if area.height >= STACK_HEIGHT {
+        Layout::vertical(halves).areas(area)
+    } else if area.width >= COLUMNS_WIDTH {
+        Layout::horizontal(halves).areas(area)
     } else {
-        area
+        return vec![(focus, area)];
     };
-    if detail.height >= STACK_HEIGHT {
-        let [pulls, runs] = Layout::vertical([Constraint::Percentage(50); 2]).areas(detail);
-        areas.extend([(Panel::Pulls, pulls), (Panel::Runs, runs)]);
-    } else if focus == Panel::Runs {
-        areas.push((Panel::Runs, detail));
-    } else {
-        areas.push((Panel::Pulls, detail));
-    }
-    areas
+    vec![(Panel::Pulls, pulls), (Panel::Runs, runs)]
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![" mkgh ".fg(Color::Black).bg(ACCENT).bold()];
+    if let Some(name) = app.open_repo() {
+        spans.push(" ".into());
+        if let Some(status) = app.selected_repo().and_then(|repo| repo.status) {
+            let (icon, color) = status_icon(status);
+            spans.push(format!("{icon} ").fg(color));
+        }
+        spans.push(name.bold());
+        if let Some((position, count)) = app.repo_position() {
+            spans.push(format!(" {position}/{count} ").fg(MUTED));
+        }
+        spans.push(" 全体:".fg(MUTED));
+    }
     if let Some(repos) = &app.repos {
         let mine: u32 = repos.iter().map(|repo| repo.my_pulls).sum();
         let reviews: usize = repos.iter().map(|repo| repo.review_requests.len()).sum();
@@ -199,7 +175,7 @@ fn footer(app: &App) -> Vec<Vec<Span<'static>>> {
         &[
             ("?", "ヘルプ"),
             ("↑↓", "移動"),
-            ("Enter", "選択"),
+            ("Enter", "開く"),
             ("a", "登録"),
             ("D", "解除"),
             ("/", "絞り込み"),
@@ -212,14 +188,8 @@ fn footer(app: &App) -> Vec<Vec<Span<'static>>> {
             ("?", "ヘルプ"),
             ("↑↓", "選択"),
             ("Enter", "詳細"),
-            (
-                "Esc",
-                if app.pull.is_some() {
-                    "選択解除"
-                } else {
-                    "一覧へ"
-                },
-            ),
+            ("Esc", "一覧へ"),
+            ("[ ]", "前後のリポジトリ"),
             ("Tab", "切替"),
             ("/", "絞り込み"),
             ("o", "ブラウザ"),
@@ -227,7 +197,10 @@ fn footer(app: &App) -> Vec<Vec<Span<'static>>> {
             ("q", "終了"),
         ]
     };
-    let keys = keys.iter().map(|(key, action)| {
+    // PRを選んでいる間だけ効くキーなので、選んだときに出す
+    let clear = (app.focus != Panel::Repos && app.pages.is_empty() && app.pull.is_some())
+        .then_some(&("Backspace", "選択解除"));
+    let keys = clear.into_iter().chain(keys).map(|(key, action)| {
         vec![
             format!(" {key} ").fg(ACCENT),
             format!("{action} ").fg(MUTED),
@@ -269,9 +242,11 @@ fn draw_repos(frame: &mut Frame, app: &App, area: Rect) {
     }
     let now = time::now();
     let rows = repos.iter().map(|repo| repo_row(repo, now));
+    // 広い画面で名前と数字が離れないよう、最も長い名前の幅に合わせる
+    let name_width = repos.iter().map(|repo| repo.name.len()).max();
     let widths = [
         Constraint::Length(2),
-        Constraint::Min(8),
+        Constraint::Max(name_width.unwrap_or(0).max(24) as u16 + 2),
         Constraint::Length(4),
         Constraint::Length(4),
         Constraint::Length(6),
@@ -294,7 +269,8 @@ fn repo_row(repo: &Repo, now: i64) -> Row<'_> {
         .my_status
         .map_or(Color::Reset, |status| status_icon(status).1);
     Row::new([
-        repo.status.map(status_cell).unwrap_or_default(),
+        // `Cell::default()`は幅が0列分になり、後ろの列がずれる
+        repo.status.map_or_else(|| Cell::from(""), status_cell),
         Cell::from(Line::from(if repo.is_missing {
             vec![name.fg(MUTED), " 見つかりません".fg(Color::Red)]
         } else {
@@ -669,26 +645,43 @@ mod tests {
     use super::*;
 
     fn panels(width: u16, height: u16, focus: Panel) -> Vec<Panel> {
-        let areas = layout(Rect::new(0, 0, width, height), focus, 5);
+        let areas = layout(Rect::new(0, 0, width, height), focus);
         areas.into_iter().map(|(panel, _)| panel).collect()
     }
 
     #[test]
     fn layout_shows_as_many_panels_as_fit() {
         use Panel::{Pulls, Repos, Runs};
-        assert_eq!(panels(170, 8, Repos), [Repos, Pulls, Runs]);
-        assert_eq!(panels(120, 40, Repos), [Repos, Pulls, Runs]);
-        assert_eq!(panels(45, 60, Repos), [Repos, Pulls, Runs]);
-        assert_eq!(panels(60, 20, Repos), [Repos]);
-        assert_eq!(panels(60, 20, Pulls), [Pulls, Runs]);
+        assert_eq!(panels(170, 40, Repos), [Repos]);
+        assert_eq!(panels(170, 40, Pulls), [Pulls, Runs]);
+        assert_eq!(panels(45, 60, Runs), [Pulls, Runs]);
+        assert_eq!(panels(120, 10, Pulls), [Pulls, Runs]);
         assert_eq!(panels(60, 10, Runs), [Runs]);
     }
 
     #[test]
-    fn tall_layout_keeps_room_for_the_detail() {
-        let areas = layout(Rect::new(0, 0, 45, 60), Panel::Repos, 100);
-        let heights: Vec<_> = areas.iter().map(|(_, area)| area.height).collect();
-        assert_eq!(heights, [20, 20, 20]);
+    fn repository_without_ci_keeps_its_columns() {
+        let repo = Repo {
+            name: "me/dotfiles".into(),
+            is_missing: false,
+            url: String::new(),
+            pushed_at: 0,
+            open_pulls: 7,
+            status: None,
+            my_pulls: 0,
+            my_status: None,
+            review_requests: Vec::new(),
+        };
+        let mut app = App::new(vec![repo.name.clone()]);
+        app.on_update(crate::fetch::Update::Repos(crate::github::RepoList {
+            repos: vec![repo],
+            other_reviews: 0,
+        }));
+        let backend = ratatui::backend::TestBackend::new(60, 8);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("│   dotfiles me"), "{screen}");
     }
 
     #[test]

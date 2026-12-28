@@ -11,6 +11,7 @@ use crate::{
 
 const PAGE: isize = 10;
 
+/// `Repos`は全画面の一覧。選ぶと、1つのリポジトリの`Pulls`と`Runs`だけの画面に移る
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Repos,
@@ -55,8 +56,6 @@ pub struct App {
     pub finder: Option<Finder>,
     pub failure: Option<(Source, String)>,
     pub notice: Option<String>,
-    /// 狭い画面で一覧だけを出している間は`false`になり、詳細を取得しない
-    pub is_detail_visible: bool,
     candidates: Vec<Candidate>,
     pulls: HashMap<String, Vec<PullRequest>>,
     runs: HashMap<RunsKey, Vec<Run>>,
@@ -83,7 +82,6 @@ impl App {
             pages: Vec::new(),
             failure: None,
             notice: None,
-            is_detail_visible: false,
             candidates: Vec::new(),
             pulls: HashMap::new(),
             runs: HashMap::new(),
@@ -105,6 +103,20 @@ impl App {
                 .filter(|repo| matches(filter, &[&repo.name]))
                 .collect(),
         )
+    }
+
+    /// 開いているリポジトリ。一覧を出している間は`None`で、PRと実行を取得しない
+    pub fn open_repo(&self) -> Option<&str> {
+        self.repo.as_deref().filter(|_| self.focus != Panel::Repos)
+    }
+
+    /// 一覧の中での位置（1から）と件数
+    pub fn repo_position(&self) -> Option<(usize, usize)> {
+        let repos = self.visible_repos()?;
+        let index = repos
+            .iter()
+            .position(|repo| Some(&repo.name) == self.repo.as_ref())?;
+        Some((index + 1, repos.len()))
     }
 
     pub fn selected_repo(&self) -> Option<&Repo> {
@@ -192,10 +204,7 @@ impl App {
         if let Some(page) = self.pages.last() {
             return page.is_active();
         }
-        let runs = self
-            .is_detail_visible
-            .then(|| self.visible_runs())
-            .flatten();
+        let runs = self.open_repo().and_then(|_| self.visible_runs());
         runs.is_some_and(|runs| runs.iter().any(|run| run.status.is_active()))
     }
 
@@ -266,11 +275,10 @@ impl App {
     pub fn take_requests(&mut self) -> Vec<Request> {
         let mut requests = Vec::new();
         let selection = self
-            .repo
-            .clone()
-            .filter(|_| self.is_detail_visible && self.pages.is_empty())
+            .open_repo()
+            .filter(|_| self.pages.is_empty())
             .map(|repo| Selection {
-                repo,
+                repo: repo.to_owned(),
                 pull: self.selected_pull().map(|pull| pull.key.clone()),
             });
         if selection != self.sent_selection {
@@ -333,11 +341,18 @@ impl App {
                 ));
                 return Some(Command::Toggle(name));
             }
-            KeyCode::Tab => self.focus_next(1),
-            KeyCode::BackTab => self.focus_next(2),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter(),
-            KeyCode::Left | KeyCode::Char('h') => self.focus = Panel::Repos,
-            KeyCode::Esc => self.back(),
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => self.back(),
+            _ if self.focus == Panel::Repos => {}
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Panel::Pulls => Panel::Runs,
+                    _ => Panel::Pulls,
+                };
+            }
+            KeyCode::Char('[') => self.switch_repo(-1),
+            KeyCode::Char(']') => self.switch_repo(1),
+            KeyCode::Backspace => self.select_pull(None),
             _ => {}
         }
         None
@@ -426,11 +441,15 @@ impl App {
         }
     }
 
-    fn focus_next(&mut self, step: usize) {
-        const PANELS: [Panel; 3] = [Panel::Repos, Panel::Pulls, Panel::Runs];
-        if self.repo.is_some() {
-            self.focus = PANELS[(self.focus as usize + step) % PANELS.len()];
-        }
+    /// 一覧に戻らずに、前後のリポジトリへ移る。端まで行くと反対側に回る
+    fn switch_repo(&mut self, step: isize) {
+        let repos = self.visible_repos().unwrap_or_default();
+        let Some((position, count)) = self.repo_position() else {
+            return;
+        };
+        let next = (position as isize - 1 + step).rem_euclid(count as isize);
+        let name = repos[next as usize].name.clone();
+        self.select_repo(Some(name));
     }
 
     fn enter(&mut self) {
@@ -457,15 +476,14 @@ impl App {
         }
     }
 
-    /// 絞り込み、PRとの連動、詳細の順に1段ずつ戻る
+    /// 絞り込みがあれば解除し、なければリポジトリ一覧へ戻る
     fn back(&mut self) {
         let filter = &mut self.filters[self.focus as usize];
         if !filter.is_empty() {
             filter.clear();
-        } else if self.pull.is_some() {
-            self.select_pull(None);
-        } else {
+        } else if self.focus != Panel::Repos {
             self.focus = Panel::Repos;
+            self.reset_detail();
         }
     }
 
@@ -531,9 +549,14 @@ impl App {
     fn select_repo(&mut self, name: Option<String>) {
         if self.repo != name {
             self.repo = name;
-            self.filters[Panel::Pulls as usize].clear();
-            self.select_pull(None);
+            self.reset_detail();
         }
+    }
+
+    fn reset_detail(&mut self) {
+        self.filters[Panel::Pulls as usize].clear();
+        self.filters[Panel::Runs as usize].clear();
+        self.select_pull(None);
     }
 
     fn select_pull(&mut self, number: Option<u64>) {
@@ -551,6 +574,8 @@ impl App {
             .any(|repo| Some(&repo.name) == self.repo.as_ref())
         {
             let first = repos.first().map(|repo| repo.name.clone());
+            // 開いていたリポジトリがなくなったら、別のものを黙って開かずに一覧へ戻る
+            self.focus = Panel::Repos;
             self.select_repo(first);
         }
     }
@@ -650,7 +675,6 @@ mod tests {
     fn app() -> App {
         let names = ["me/a", "me/b"].map(String::from);
         let mut app = App::new(names.to_vec());
-        app.is_detail_visible = true;
         app.on_update(Update::Repos(RepoList {
             repos: names.iter().map(|name| repo(name)).collect(),
             other_reviews: 0,
@@ -682,23 +706,53 @@ mod tests {
     }
 
     #[test]
-    fn runs_follow_the_selected_pull_until_escape() {
+    fn runs_follow_the_selected_pull_until_it_is_cleared() {
         let mut app = app();
         press(&mut app, &[KeyCode::Enter]);
-        assert_eq!(app.take_requests(), []);
+        assert_eq!(selected_pull(&app.take_requests()), None);
         press(&mut app, &[KeyCode::Down]);
         assert_eq!(selected_pull(&app.take_requests()), Some(4));
-        press(&mut app, &[KeyCode::Esc]);
+        press(&mut app, &[KeyCode::Tab, KeyCode::Backspace]);
         assert_eq!(selected_pull(&app.take_requests()), None);
-        assert_eq!(app.focus, Panel::Pulls);
+        assert_eq!(app.focus, Panel::Runs);
+    }
+
+    #[test]
+    fn escape_clears_the_filter_and_then_returns_to_the_list() {
+        let mut app = app();
+        let filter = [KeyCode::Char('/'), KeyCode::Char('4'), KeyCode::Enter];
+        press(&mut app, &[KeyCode::Enter]);
+        press(&mut app, &filter);
+        press(&mut app, &[KeyCode::Down]);
+        app.take_requests();
         press(&mut app, &[KeyCode::Esc]);
-        assert_eq!(app.focus, Panel::Repos);
+        assert_eq!((app.focus, app.pull), (Panel::Pulls, Some(4)));
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!((app.focus, app.pull), (Panel::Repos, None));
+        assert_eq!(app.take_requests(), [Request::Select(None)]);
+    }
+
+    #[test]
+    fn brackets_switch_repositories_without_the_list() {
+        let mut app = app();
+        press(&mut app, &[KeyCode::Char(']')]);
+        assert_eq!(app.open_repo(), None);
+        press(&mut app, &[KeyCode::Enter, KeyCode::Tab]);
+        for (key, name) in [(']', "me/b"), (']', "me/a"), ('[', "me/b")] {
+            press(&mut app, &[KeyCode::Char(key)]);
+            assert_eq!(app.open_repo(), Some(name));
+        }
+        assert_eq!(app.focus, Panel::Runs);
+        app.on_names(vec!["me/a".into()]);
+        assert_eq!(app.open_repo(), None);
     }
 
     #[test]
     fn opening_a_pull_pauses_the_lists() {
         let mut app = app();
-        press(&mut app, &[KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+        press(&mut app, &[KeyCode::Enter, KeyCode::Down]);
+        app.take_requests();
+        press(&mut app, &[KeyCode::Enter]);
         let target = Target::PullRequest {
             repo: "me/a".into(),
             number: 4,
