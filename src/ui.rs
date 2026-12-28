@@ -241,9 +241,14 @@ fn draw_repos(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let now = time::now();
-    let rows = repos.iter().map(|repo| repo_row(repo, now));
+    let rows = repos
+        .iter()
+        .map(|repo| repo_row(repo, app.names.contains(&repo.name), now));
     // 広い画面で名前と数字が離れないよう、最も長い名前の幅に合わせる
-    let name_width = repos.iter().map(|repo| repo.name.len()).max();
+    let name_width = repos
+        .iter()
+        .map(|repo| repo.name.len() + if app.names.contains(&repo.name) { 0 } else { 7 })
+        .max();
     let widths = [
         Constraint::Length(2),
         Constraint::Max(name_width.unwrap_or(0).max(24) as u16 + 2),
@@ -259,7 +264,7 @@ fn draw_repos(frame: &mut Frame, app: &App, area: Rect) {
     draw_table(frame, block, area, header, rows, widths, cursor);
 }
 
-fn repo_row(repo: &Repo, now: i64) -> Row<'_> {
+fn repo_row(repo: &Repo, is_registered: bool, now: i64) -> Row<'_> {
     let (owner, name) = repo.name.split_once('/').unwrap_or(("", &repo.name));
     let count = |count: usize, style: Style| match count {
         0 => right("·".fg(MUTED)),
@@ -273,13 +278,19 @@ fn repo_row(repo: &Repo, now: i64) -> Row<'_> {
         repo.status.map_or_else(|| Cell::from(""), status_cell),
         Cell::from(Line::from(if repo.is_missing {
             vec![name.fg(MUTED), " 見つかりません".fg(Color::Red)]
-        } else {
+        } else if is_registered {
             vec![name.into(), format!(" {owner}").fg(MUTED)]
+        } else {
+            vec![name.into(), format!(" {owner} 未登録").fg(MUTED)]
         })),
         count(repo.open_pulls as usize, Style::new()),
         count(repo.my_pulls as usize, Style::new().fg(my_color).bold()),
         count(repo.review_requests.len(), Style::new().fg(LINKED).bold()),
-        right(age(now - repo.pushed_at).fg(MUTED)),
+        if repo.is_missing {
+            Cell::from("")
+        } else {
+            right(age(now - repo.pushed_at).fg(MUTED))
+        },
     ])
 }
 
@@ -295,7 +306,7 @@ fn draw_pulls(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     if pulls.is_empty() {
-        draw_message(frame, block, area, "PRはありません");
+        draw_message(frame, block, area, empty(app, "PRはありません"));
         return;
     }
     let now = time::now();
@@ -409,7 +420,7 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     if runs.is_empty() {
-        draw_message(frame, block, area, "実行はありません");
+        draw_message(frame, block, area, empty(app, "実行はありません"));
         return;
     }
     let now = time::now();
@@ -574,6 +585,15 @@ fn draw_message(frame: &mut Frame, block: Block, area: Rect, message: &str) {
     frame.render_widget(text.block(block), area);
 }
 
+fn empty(app: &App, message: &'static str) -> &'static str {
+    match app.selected_repo() {
+        Some(repo) if repo.is_missing => {
+            "リポジトリが見つかりません（名前と権限を確認してください）"
+        }
+        _ => message,
+    }
+}
+
 fn pending(app: &App) -> &'static str {
     if app.repo.is_some() {
         "読み込み中…"
@@ -672,7 +692,7 @@ mod tests {
             my_status: None,
             review_requests: Vec::new(),
         };
-        let mut app = App::new(vec![repo.name.clone()]);
+        let mut app = App::new(vec![repo.name.clone()], None);
         app.on_update(crate::fetch::Update::Repos(crate::github::RepoList {
             repos: vec![repo],
             other_reviews: 0,

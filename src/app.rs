@@ -41,7 +41,10 @@ pub struct Finder {
 /// 一覧の選択は、更新で並びが変わっても追えるよう、位置でなく名前や番号で持つ
 pub struct App {
     pub focus: Panel,
+    /// 登録したリポジトリ
     pub names: Vec<String>,
+    /// 起動時に指定された、登録していないリポジトリ。終了するまで一覧に加える
+    guest: Option<String>,
     pub repos: Option<Vec<Repo>>,
     pub other_reviews: usize,
     pub repo: Option<String>,
@@ -65,15 +68,28 @@ pub struct App {
 }
 
 impl App {
-    /// 登録がなければ、最初に登録の画面を開く
-    pub fn new(names: Vec<String>) -> Self {
+    /// `opened`があれば、そのリポジトリを開いて始める。
+    /// なければ一覧から始め、登録もなければ登録の画面を開く
+    pub fn new(names: Vec<String>, opened: Option<String>) -> Self {
+        // GitHubは大文字と小文字を区別しないので、登録した表記に揃える
+        let registered = opened.as_ref().and_then(|opened| {
+            let mut names = names.iter();
+            names.find(|name| name.eq_ignore_ascii_case(opened))
+        });
+        let repo = registered.cloned().or_else(|| opened.clone());
+        let is_empty = names.is_empty() && repo.is_none();
         Self {
-            focus: Panel::Repos,
-            finder: names.is_empty().then(Finder::default),
-            repos: names.is_empty().then(Vec::new),
+            focus: if repo.is_some() {
+                Panel::Pulls
+            } else {
+                Panel::Repos
+            },
+            finder: is_empty.then(Finder::default),
+            repos: is_empty.then(Vec::new),
+            guest: opened.filter(|_| registered.is_none()),
             names,
             other_reviews: 0,
-            repo: None,
+            repo,
             pull: None,
             run: None,
             filters: Default::default(),
@@ -192,11 +208,20 @@ impl App {
         found
     }
 
+    /// 状況を取得するリポジトリ
+    pub fn watched(&self) -> Vec<String> {
+        let guest = self.guest.iter().filter(|name| !self.names.contains(name));
+        self.names.iter().chain(guest).cloned().collect()
+    }
+
     pub fn on_names(&mut self, names: Vec<String>) {
-        if let Some(repos) = &mut self.repos {
-            repos.retain(|repo| names.contains(&repo.name));
-        }
+        // 一度登録してから解除したものは、一覧に残さない
+        self.guest.take_if(|guest| names.contains(guest));
         self.names = names;
+        let watched = self.watched();
+        if let Some(repos) = &mut self.repos {
+            repos.retain(|repo| watched.contains(&repo.name));
+        }
         self.keep_repo_visible();
     }
 
@@ -216,7 +241,8 @@ impl App {
                     other_reviews,
                 } = list;
                 // 取得中に登録を解除したものを戻さない
-                repos.retain(|repo| self.names.contains(&repo.name));
+                let watched = self.watched();
+                repos.retain(|repo| watched.contains(&repo.name));
                 self.repos = Some(repos);
                 self.other_reviews = other_reviews;
                 self.keep_repo_visible();
@@ -336,6 +362,10 @@ impl App {
             KeyCode::Char('a') => self.finder = Some(Finder::default()),
             KeyCode::Char('D') if self.focus == Panel::Repos => {
                 let name = self.repo.clone()?;
+                if !self.names.contains(&name) {
+                    self.notice = Some(format!("{name} は登録していません"));
+                    return None;
+                }
                 self.notice = Some(format!(
                     "{name} の登録を解除しました（aキーで登録し直せます）"
                 ));
@@ -674,7 +704,7 @@ mod tests {
 
     fn app() -> App {
         let names = ["me/a", "me/b"].map(String::from);
-        let mut app = App::new(names.to_vec());
+        let mut app = App::new(names.to_vec(), None);
         app.on_update(Update::Repos(RepoList {
             repos: names.iter().map(|name| repo(name)).collect(),
             other_reviews: 0,
@@ -778,6 +808,33 @@ mod tests {
             other_reviews: 0,
         }));
         assert_eq!(app.visible_repos().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opened_repository_is_shown_without_registering_it() {
+        let names = vec!["me/a".to_owned()];
+        let mut app = App::new(names.clone(), Some("org/x".into()));
+        assert_eq!(app.open_repo(), Some("org/x"));
+        assert_eq!(selected_pull(&app.take_requests()), None);
+        app.on_update(Update::Repos(RepoList {
+            repos: vec![repo("me/a"), repo("org/x")],
+            other_reviews: 0,
+        }));
+        assert_eq!(app.open_repo(), Some("org/x"));
+        assert_eq!(app.names, names);
+        let command = press(&mut app, &[KeyCode::Esc, KeyCode::Char('D')]);
+        assert_eq!(command, None);
+        // 登録してから解除すると、一覧からも消える
+        app.on_names(vec!["me/a".into(), "org/x".into()]);
+        app.on_names(names.clone());
+        assert_eq!(app.watched(), names);
+    }
+
+    #[test]
+    fn opened_repository_uses_the_registered_spelling() {
+        let app = App::new(vec!["me/a".into()], Some("Me/A".into()));
+        assert_eq!(app.open_repo(), Some("me/a"));
+        assert_eq!(app.watched(), ["me/a"]);
     }
 
     #[test]
