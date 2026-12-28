@@ -46,9 +46,21 @@ const ACTIVE_TICK: Duration = Duration::from_secs(1);
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    /// 最初に開くリポジトリ（owner/name）。登録していなくても開ける
+    #[arg(value_name = "REPOSITORY", value_parser = repository)]
+    repository: Option<String>,
+
     /// 更新間隔（秒、15以上）。実行中のものがある間は15秒
     #[arg(short, long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(15..))]
     interval: u64,
+}
+
+fn repository(text: &str) -> Result<String, &'static str> {
+    if registry::is_name(text) {
+        Ok(text.into())
+    } else {
+        Err("owner/nameの形で指定してください")
+    }
 }
 
 enum Event {
@@ -67,13 +79,13 @@ fn main() -> Result<()> {
     let client = Client::new(api_url, &token()?);
 
     let registry = Registry::open()?;
-    let names = registry.load()?;
+    let app = App::new(registry.load()?, cli.repository);
 
     let (events_tx, events) = mpsc::channel();
     let (requests_tx, requests) = mpsc::channel();
     let updates = events_tx.clone();
     let interval = Duration::from_secs(cli.interval);
-    let fetcher = Fetcher::new(client, names.clone(), interval, move |update| {
+    let fetcher = Fetcher::new(client, app.watched(), interval, move |update| {
         let _ = updates.send(Event::Update(update));
     });
     thread::spawn(move || fetcher.run(requests));
@@ -91,7 +103,6 @@ fn main() -> Result<()> {
         }
         let _ = input.send(Event::Quit);
     });
-    let app = App::new(names);
     let result = run(terminal, app, &registry, &events, &events_tx, &requests_tx);
     ratatui::restore();
     result
@@ -136,8 +147,8 @@ fn run(
             Some(Command::Refresh) => requests.send(Request::Refresh)?,
             Some(Command::Toggle(name)) => match registry.toggle(&name) {
                 Ok(names) => {
-                    app.on_names(names.clone());
-                    requests.send(Request::Watch(names))?;
+                    app.on_names(names);
+                    requests.send(Request::Watch(app.watched()))?;
                 }
                 Err(error) => app.notice = Some(error.to_string()),
             },

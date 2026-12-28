@@ -48,8 +48,11 @@ cargo install --locked --git https://github.com/miya10kei/mkgh
 
 ```sh
 gh auth login   # 未ログインの場合だけ
-mkgh
+mkgh            # リポジトリの一覧から始める
+mkgh owner/name # そのリポジトリのPRとActionsを開いて始める
 ```
+
+登録していないリポジトリを指定すると、登録はせず、終了するまで一覧に加える。
 
 | オプション | 内容 |
 | --- | --- |
