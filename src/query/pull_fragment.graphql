@@ -1,0 +1,15 @@
+fragment Pull on PullRequest {
+  number
+  title
+  url
+  isDraft
+  mergeable
+  reviewDecision
+  createdAt
+  updatedAt
+  headRefName
+  headRefOid
+  headRepository { nameWithOwner }
+  viewerDidAuthor
+  author { login }
+}

@@ -1,0 +1,24 @@
+query Pulls($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    open: pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        ...Pull
+        commits(last: 1) { nodes { commit { statusCheckRollup { ...Counts } } } }
+      }
+    }
+    merged: pullRequests(states: MERGED, first: 20, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        ...Pull
+        mergedAt
+        mergeCommit { oid statusCheckRollup { ...Counts } }
+      }
+    }
+  }
+}
+
+fragment Counts on StatusCheckRollup {
+  contexts(first: 1) {
+    checkRunCountsByState { state count }
+    statusContextCountsByState { state count }
+  }
+}

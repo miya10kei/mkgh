@@ -1,0 +1,24 @@
+query Repos {
+  mine: search(type: ISSUE, query: "is:pr is:open archived:false author:@me", first: 100) {
+    nodes {
+      ... on PullRequest {
+        number
+        repository { nameWithOwner }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      }
+    }
+  }
+  review: search(type: ISSUE, query: "is:pr is:open archived:false review-requested:@me", first: 100) {
+    nodes { ... on PullRequest { number repository { nameWithOwner } } }
+  }
+}
+
+fragment Repo on Repository {
+  nameWithOwner
+  url
+  pushedAt
+  pullRequests(states: OPEN) { totalCount }
+  defaultBranchRef {
+    target { ... on Commit { statusCheckRollup { state } } }
+  }
+}
