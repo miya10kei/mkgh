@@ -7,7 +7,9 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{ACCENT, LINKED, MUTED, SELECTED, bordered, draw_message, pull_state, status_icon};
+use super::{
+    ACCENT, LINKED, MUTED, SELECTED, bordered, draw_message, flow, pull_state, status_icon,
+};
 use crate::{
     format::{age, duration},
     log::ERROR_MARK,
@@ -89,16 +91,17 @@ pub fn draw(frame: &mut Frame, page: &mut Page, area: Rect) {
 impl Writer<'_> {
     fn pull(&mut self, detail: &PullDetail) {
         let pull = &detail.pull;
-        self.text(pull.title.clone().bold());
-        let mut summary = vec![pull_state(pull, false), "  ".into()];
-        summary.extend([
-            pull.author.clone().into(),
-            format!("  {} → {}", pull.key.branch, detail.base).fg(MUTED),
-            format!("  +{}", detail.additions).fg(Color::Green),
-            format!(" -{}", detail.deletions).fg(Color::Red),
-            format!("  {}", age(self.now - pull.last_event_at())).fg(MUTED),
+        self.title(&pull.title);
+        self.summary(vec![
+            vec![pull_state(pull, false), "  ".into()],
+            vec![pull.author.clone().into(), "  ".into()],
+            vec![format!("{} → {}  ", pull.key.branch, detail.base).fg(MUTED)],
+            vec![
+                format!("+{}", detail.additions).fg(Color::Green),
+                format!(" -{}  ", detail.deletions).fg(Color::Red),
+            ],
+            vec![age(self.now - pull.last_event_at()).fg(MUTED)],
         ]);
-        self.push(Line::from(summary), None);
 
         self.heading("本文".into());
         self.body(&detail.body);
@@ -219,25 +222,22 @@ impl Writer<'_> {
         let count = format!("+{} -{}", file.additions, file.deletions);
         let action = Action::File(file.path.clone());
         let change = file.change.to_string().fg(color);
-        self.row(
-            change,
-            file.path.clone().into(),
-            count.fg(MUTED),
-            Some(action),
-        );
+        let room = self.width.saturating_sub(count.width() + 3);
+        let path = keep_end(&file.path, room);
+        self.row(change, path.into(), count.fg(MUTED), Some(action));
     }
 
     fn run(&mut self, detail: &RunDetail) {
         let run = &detail.run;
         let (icon, color) = status_icon(run.status);
-        self.text(run.title.clone().bold());
-        let summary = vec![
-            format!("{icon} {}", run.workflow).fg(color),
-            format!("  {} ({})  {}", run.branch, run.event, run.actor).fg(MUTED),
-            format!("  {}", duration(run.elapsed(self.now))).into(),
-            format!("  {}", age(self.now - run.created_at)).fg(MUTED),
-        ];
-        self.push(Line::from(summary), None);
+        self.title(&run.title);
+        self.summary(vec![
+            vec![format!("{icon} {}  ", run.workflow).fg(color)],
+            vec![format!("{} ({})  ", run.branch, run.event).fg(MUTED)],
+            vec![format!("{}  ", run.actor).fg(MUTED)],
+            vec![format!("{}  ", duration(run.elapsed(self.now))).into()],
+            vec![age(self.now - run.created_at).fg(MUTED)],
+        ]);
 
         self.heading(format!("ジョブ {}", detail.jobs.len()));
         for job in &detail.jobs {
@@ -274,6 +274,18 @@ impl Writer<'_> {
         };
         for line in wrap(text, self.width) {
             self.text(line.fg(color));
+        }
+    }
+
+    fn title(&mut self, title: &str) {
+        for line in wrap(title, self.width) {
+            self.text(line.bold());
+        }
+    }
+
+    fn summary(&mut self, groups: Vec<Vec<Span<'static>>>) {
+        for line in flow(groups, self.width) {
+            self.push(line, None);
         }
     }
 
@@ -329,7 +341,7 @@ impl Writer<'_> {
 }
 
 /// 全角文字の幅を数えて折り返す。空行も1行として返す
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     let mut used = 0;
     for character in text.chars().filter(|character| !character.is_control()) {
@@ -345,6 +357,23 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             .push(character);
     }
     lines
+}
+
+/// 収まらないパスは、見分けにくくならないよう、先頭を縮めてファイル名を残す
+fn keep_end(path: &str, width: usize) -> String {
+    if path.width() <= width {
+        return path.into();
+    }
+    let mut start = path.len();
+    let mut used = 1;
+    for (index, character) in path.char_indices().rev() {
+        used += character.width().unwrap_or(0);
+        if used > width {
+            break;
+        }
+        start = index;
+    }
+    format!("…{}", &path[start..])
 }
 
 /// PRのテンプレートに含まれる、GitHubの画面には出ない説明を取り除く
@@ -367,6 +396,13 @@ mod tests {
         assert_eq!(wrap("あいう", 4), ["あい", "う"]);
         assert_eq!(wrap("", 4), [""]);
         assert_eq!(wrap("あ", 1), ["あ"]);
+    }
+
+    #[test]
+    fn keep_end_leaves_the_file_name() {
+        assert_eq!(keep_end("src/ui/page.rs", 14), "src/ui/page.rs");
+        assert_eq!(keep_end("src/ui/page.rs", 8), "…page.rs");
+        assert_eq!(keep_end("src/日本.rs", 8), "…日本.rs");
     }
 
     #[test]

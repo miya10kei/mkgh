@@ -4,10 +4,11 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 
+use self::page::wrap;
 use crate::{
     app::{App, Finder, Panel},
     format::{age, duration},
@@ -25,6 +26,11 @@ const SPLIT_WIDTH: u16 = 100;
 const COLUMNS_WIDTH: u16 = 150;
 /// これより低いと、PRとActionsを上下に並べない
 const STACK_HEIGHT: u16 = 14;
+/// 幅が狭くても、これ以上の高さがあれば、3つの一覧を縦に積む
+const TALL_HEIGHT: u16 = 28;
+/// これより狭い一覧は、高さがあれば1件を2行で表示する
+const TWO_LINE_WIDTH: u16 = 70;
+const TWO_LINE_HEIGHT: u16 = 11;
 const HELP: [(&str, &str); 19] = [
     ("↑↓ jk, g G", "移動"),
     ("PgUp PgDn", "10行ずつ移動（詳細では画面のスクロール）"),
@@ -48,13 +54,17 @@ const HELP: [(&str, &str); 19] = [
 ];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let mut footer_lines = flow(footer(app), area.width.into());
+    footer_lines.truncate(if area.height > TALL_HEIGHT { 3 } else { 1 });
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(footer_lines.len() as u16),
     ])
-    .areas(frame.area());
-    let areas = layout(body, app.focus);
+    .areas(area);
+    let repo_count = app.visible_repos().map_or(0, |repos| repos.len());
+    let areas = layout(body, app.focus, repo_count);
     app.is_detail_visible = areas.iter().any(|(panel, _)| *panel != Panel::Repos);
 
     draw_header(frame, app, header);
@@ -71,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Panel::Runs => draw_runs(frame, app, area),
         }
     }
-    draw_footer(frame, app, footer);
+    frame.render_widget(Text::from(footer_lines), footer);
     if let Some(finder) = &app.finder {
         draw_finder(frame, app, finder, body);
     }
@@ -80,7 +90,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn layout(area: Rect, focus: Panel) -> Vec<(Panel, Rect)> {
+fn layout(area: Rect, focus: Panel, repo_count: usize) -> Vec<(Panel, Rect)> {
     if area.width >= COLUMNS_WIDTH && area.height < STACK_HEIGHT {
         let [repos, pulls, runs] = Layout::horizontal([
             Constraint::Percentage(30),
@@ -100,12 +110,19 @@ fn layout(area: Rect, focus: Panel) -> Vec<(Panel, Rect)> {
             Layout::horizontal([Constraint::Percentage(38), Constraint::Min(0)]).areas(area);
         areas.push((Panel::Repos, repos));
         detail
+    } else if area.height >= TALL_HEIGHT {
+        // 枠と見出しの3行を足した、すべてのリポジトリが収まる高さ。多いときは1/3まで
+        let height = (repo_count.max(1) + 3).min(usize::from(area.height / 3));
+        let [repos, detail] =
+            Layout::vertical([Constraint::Length(height as u16), Constraint::Min(0)]).areas(area);
+        areas.push((Panel::Repos, repos));
+        detail
     } else if focus == Panel::Repos {
         return vec![(Panel::Repos, area)];
     } else {
         area
     };
-    if area.height >= STACK_HEIGHT {
+    if detail.height >= STACK_HEIGHT {
         let [pulls, runs] = Layout::vertical([Constraint::Percentage(50); 2]).areas(detail);
         areas.extend([(Panel::Pulls, pulls), (Panel::Runs, runs)]);
     } else if focus == Panel::Runs {
@@ -128,15 +145,15 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(format!(" 自分のPR {mine} ").into());
         let color = if reviews > 0 { LINKED } else { Color::Reset };
         spans.push(format!(" レビュー依頼 {reviews} ").fg(color));
-        if app.other_reviews > 0 {
-            let text = format!("(未登録のリポジトリに+{}) ", app.other_reviews);
-            spans.push(text.fg(MUTED));
-        }
         for status in [Status::Failure, Status::Running] {
             if count(status) > 0 {
                 let (icon, color) = status_icon(status);
                 spans.push(format!(" {icon} {} ", count(status)).fg(color));
             }
+        }
+        if app.other_reviews > 0 {
+            let text = format!("(未登録のリポジトリに+{}) ", app.other_reviews);
+            spans.push(text.fg(MUTED));
         }
     } else if app.failure.is_none() {
         spans.push(" 読み込み中… ".fg(MUTED));
@@ -144,23 +161,21 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Line::from(spans), area);
 }
 
-fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+/// 入力中の文字、知らせ、エラー、キーの説明のうち、今必要な1つ
+fn footer(app: &App) -> Vec<Vec<Span<'static>>> {
+    let message = |text: &str, color| {
+        let words = text.split_inclusive(' ').map(str::to_owned);
+        words.map(|word| vec![word.fg(color)]).collect()
+    };
     if app.is_typing {
-        let line = Line::from(vec![
-            " / ".fg(ACCENT),
-            app.filter(app.focus).into(),
-            "█".fg(ACCENT),
-        ]);
-        frame.render_widget(line, area);
-        return;
+        let filter = app.filter(app.focus).to_owned();
+        return vec![vec![" / ".fg(ACCENT), filter.into(), "█".fg(ACCENT)]];
     }
     if let Some(notice) = &app.notice {
-        frame.render_widget(Line::from(format!(" {notice}")).fg(Color::Yellow), area);
-        return;
+        return message(&format!(" {notice}"), Color::Yellow);
     }
-    if let Some((_, message)) = &app.failure {
-        frame.render_widget(Line::from(format!(" {message}")).fg(Color::Red), area);
-        return;
+    if let Some((_, text)) = &app.failure {
+        return message(&format!(" {text}"), Color::Red);
     }
     let keys: &[(&str, &str)] = if app.finder.is_some() {
         &[
@@ -212,13 +227,28 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("q", "終了"),
         ]
     };
-    let spans = keys.iter().flat_map(|(key, action)| {
-        [
+    let keys = keys.iter().map(|(key, action)| {
+        vec![
             format!(" {key} ").fg(ACCENT),
             format!("{action} ").fg(MUTED),
         ]
     });
-    frame.render_widget(Line::from_iter(spans), area);
+    keys.collect()
+}
+
+/// まとまりの途中では改行せずに、幅に収まるよう並べる
+fn flow(groups: Vec<Vec<Span<'static>>>, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for group in groups {
+        let group_width: usize = group.iter().map(Span::width).sum();
+        let line = lines.last().expect("starts with a line");
+        if line.width() > 0 && line.width() + group_width > width {
+            lines.push(Line::default());
+        }
+        let line = lines.last_mut().expect("starts with a line");
+        line.spans.extend(group);
+    }
+    lines
 }
 
 fn draw_repos(frame: &mut Frame, app: &App, area: Rect) {
@@ -293,6 +323,16 @@ fn draw_pulls(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let now = time::now();
+    let cursor = pulls
+        .iter()
+        .position(|pull| Some(pull.key.number) == app.pull);
+    if has_two_lines(area) {
+        let rows = pulls
+            .iter()
+            .map(|pull| tall_pull_row(pull, app.is_review_requested(pull), now));
+        draw_tall_table(frame, block, area, rows, cursor);
+        return;
+    }
     let rows = pulls
         .iter()
         .map(|pull| pull_row(pull, app.is_review_requested(pull), now));
@@ -306,9 +346,6 @@ fn draw_pulls(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(4),
     ];
     let header = ["CI", "STATE", "     #", "TITLE", "AUTHOR", " UPD"];
-    let cursor = pulls
-        .iter()
-        .position(|pull| Some(pull.key.number) == app.pull);
     draw_table(frame, block, area, header, rows, widths, cursor);
 }
 
@@ -316,23 +353,50 @@ fn pull_row(pull: &PullRequest, is_review_requested: bool, now: i64) -> Row<'_> 
     let checks = match pull.checks.status() {
         Some(status) => {
             let (icon, color) = status_icon(status);
-            format!("{icon} {}/{}", pull.checks.passed, pull.checks.total()).fg(color)
+            format!("{icon} {}", pull_checks(pull)).fg(color)
         }
         None => "·".fg(MUTED),
     };
-    let author = Span::raw(&*pull.author);
     Row::new([
         Cell::from(checks),
         Cell::from(pull_state(pull, is_review_requested)),
         right(pull.key.number.to_string().fg(MUTED)),
         Cell::from(&*pull.title),
-        Cell::from(if pull.is_mine {
-            author.fg(ACCENT).bold()
-        } else {
-            author.fg(MUTED)
-        }),
+        Cell::from(pull_author(pull)),
         right(age(now - pull.last_event_at()).fg(MUTED)),
     ])
+}
+
+fn tall_pull_row(pull: &PullRequest, is_review_requested: bool, now: i64) -> Row<'_> {
+    let (icon, color) = pull.checks.status().map_or(("·", MUTED), status_icon);
+    let checks = match pull.checks.total() {
+        0 => "  ".into(),
+        _ => format!("  {} ", pull_checks(pull)).fg(color),
+    };
+    two_line_row(
+        vec![icon.fg(color), " ".into(), (&*pull.title).into()],
+        format!("#{}", pull.key.number).fg(MUTED),
+        vec![
+            checks,
+            pull_state(pull, is_review_requested),
+            "  ".into(),
+            pull_author(pull),
+        ],
+        age(now - pull.last_event_at()).fg(MUTED),
+    )
+}
+
+fn pull_checks(pull: &PullRequest) -> String {
+    format!("{}/{}", pull.checks.passed, pull.checks.total())
+}
+
+fn pull_author(pull: &PullRequest) -> Span<'_> {
+    let author = Span::raw(&*pull.author);
+    if pull.is_mine {
+        author.fg(ACCENT).bold()
+    } else {
+        author.fg(MUTED)
+    }
 }
 
 /// 自分がすべきこと、マージできない理由の順に、1つだけ出す
@@ -373,6 +437,12 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let now = time::now();
+    let cursor = runs.iter().position(|run| Some(run.id) == app.run);
+    if has_two_lines(area) {
+        let rows = runs.iter().map(|run| tall_run_row(run, now));
+        draw_tall_table(frame, block, area, rows, cursor);
+        return;
+    }
     let rows = runs.iter().map(|run| run_row(run, now));
     let widths = [
         Constraint::Length(1),
@@ -383,7 +453,6 @@ fn draw_runs(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(4),
     ];
     let header = ["", "WORKFLOW", "TITLE", "BRANCH", "   TIME", " AGE"];
-    let cursor = runs.iter().position(|run| Some(run.id) == app.run);
     draw_table(frame, block, area, header, rows, widths, cursor);
 }
 
@@ -398,6 +467,49 @@ fn run_row(run: &Run, now: i64) -> Row<'_> {
     ])
 }
 
+fn tall_run_row(run: &Run, now: i64) -> Row<'_> {
+    let (icon, color) = status_icon(run.status);
+    two_line_row(
+        vec![icon.fg(color), " ".into(), (&*run.workflow).into()],
+        duration(run.elapsed(now)).into(),
+        vec![
+            "  ".into(),
+            (&*run.branch).into(),
+            "  ".into(),
+            Span::raw(&*run.title).fg(MUTED),
+        ],
+        age(now - run.created_at).fg(MUTED),
+    )
+}
+
+fn has_two_lines(area: Rect) -> bool {
+    area.width < TWO_LINE_WIDTH && area.height >= TWO_LINE_HEIGHT
+}
+
+fn two_line_row<'a>(
+    top: Vec<Span<'a>>,
+    top_right: Span<'a>,
+    bottom: Vec<Span<'a>>,
+    bottom_right: Span<'a>,
+) -> Row<'a> {
+    let right = Text::from(vec![Line::from(top_right), Line::from(bottom_right)]);
+    let left = Text::from(vec![Line::from(top), Line::from(bottom)]);
+    Row::new([Cell::from(left), Cell::from(right.right_aligned())]).height(2)
+}
+
+fn draw_tall_table<'a>(
+    frame: &mut Frame,
+    block: Block,
+    area: Rect,
+    rows: impl Iterator<Item = Row<'a>>,
+    cursor: Option<usize>,
+) {
+    let table = Table::new(rows, [Constraint::Min(0), Constraint::Length(7)])
+        .row_highlight_style(Style::new().bg(SELECTED))
+        .block(block);
+    frame.render_stateful_widget(table, area, &mut TableState::new().with_selected(cursor));
+}
+
 fn draw_finder(frame: &mut Frame, app: &App, finder: &Finder, body: Rect) {
     let area = popup(body, 100, 30);
     let title = vec![
@@ -410,7 +522,7 @@ fn draw_finder(frame: &mut Frame, app: &App, finder: &Finder, body: Rect) {
     frame.render_widget(Clear, area);
     let found = app.found();
     if found.is_empty() {
-        draw_message(frame, block, area, "検索中…");
+        draw_message(frame, block, area, "一致するリポジトリはまだありません");
         return;
     }
     let now = time::now();
@@ -423,10 +535,16 @@ fn draw_finder(frame: &mut Frame, app: &App, finder: &Finder, body: Rect) {
             right(age(now - candidate.pushed_at).fg(MUTED)),
         ])
     });
+    // 狭いときは、説明より名前を優先する
+    let description = if area.width < TWO_LINE_WIDTH {
+        Constraint::Length(0)
+    } else {
+        Constraint::Fill(1)
+    };
     let widths = [
         Constraint::Length(1),
         Constraint::Fill(1),
-        Constraint::Fill(1),
+        description,
         Constraint::Length(4),
     ];
     let header = ["", "REPOSITORY", "DESCRIPTION", "PUSH"];
@@ -442,9 +560,18 @@ fn draw_finder(frame: &mut Frame, app: &App, finder: &Finder, body: Rect) {
 }
 
 fn draw_help(frame: &mut Frame, body: Rect) {
-    let area = popup(body, 74, HELP.len() as u16 + 2);
-    let rows = HELP.map(|(key, action)| Row::new([key.fg(ACCENT), action.into()]));
-    let table = Table::new(rows, [Constraint::Length(22), Constraint::Min(0)])
+    const KEY_WIDTH: u16 = 16;
+    let width = body.width.min(74);
+    let action_width = usize::from(width.saturating_sub(KEY_WIDTH + 3)).max(1);
+    let actions = HELP.map(|(key, action)| (key, wrap(action, action_width)));
+    let height: usize = actions.iter().map(|(_, lines)| lines.len()).sum();
+    let area = popup(body, width, height as u16 + 2);
+    let rows = actions.map(|(key, lines)| {
+        let height = lines.len() as u16;
+        let action = Text::from_iter(lines);
+        Row::new([Cell::from(key.fg(ACCENT)), Cell::from(action)]).height(height)
+    });
+    let table = Table::new(rows, [Constraint::Length(KEY_WIDTH), Constraint::Min(0)])
         .block(bordered(ACCENT).title(" ヘルプ ".bold()));
     frame.render_widget(Clear, area);
     frame.render_widget(table, area);
@@ -535,4 +662,40 @@ fn status_cell(status: Status) -> Cell<'static> {
 
 fn right<'a>(span: Span<'a>) -> Cell<'a> {
     Cell::from(Line::from(span).right_aligned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panels(width: u16, height: u16, focus: Panel) -> Vec<Panel> {
+        let areas = layout(Rect::new(0, 0, width, height), focus, 5);
+        areas.into_iter().map(|(panel, _)| panel).collect()
+    }
+
+    #[test]
+    fn layout_shows_as_many_panels_as_fit() {
+        use Panel::{Pulls, Repos, Runs};
+        assert_eq!(panels(170, 8, Repos), [Repos, Pulls, Runs]);
+        assert_eq!(panels(120, 40, Repos), [Repos, Pulls, Runs]);
+        assert_eq!(panels(45, 60, Repos), [Repos, Pulls, Runs]);
+        assert_eq!(panels(60, 20, Repos), [Repos]);
+        assert_eq!(panels(60, 20, Pulls), [Pulls, Runs]);
+        assert_eq!(panels(60, 10, Runs), [Runs]);
+    }
+
+    #[test]
+    fn tall_layout_keeps_room_for_the_detail() {
+        let areas = layout(Rect::new(0, 0, 45, 60), Panel::Repos, 100);
+        let heights: Vec<_> = areas.iter().map(|(_, area)| area.height).collect();
+        assert_eq!(heights, [20, 20, 20]);
+    }
+
+    #[test]
+    fn flow_breaks_only_between_groups() {
+        let groups = ["あい", "cd", "ef"].map(|text| vec![Span::raw(text)]);
+        let lines = flow(groups.to_vec(), 6);
+        let lines: Vec<_> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(lines, ["あいcd", "ef"]);
+    }
 }
