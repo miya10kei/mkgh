@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
 use crossterm::{
     clipboard::CopyToClipboard,
     event::{Event as TermEvent, KeyEventKind},
@@ -42,10 +42,19 @@ use crate::{
 const TICK: Duration = Duration::from_secs(30);
 const ACTIVE_TICK: Duration = Duration::from_secs(1);
 
+const ZSH_COMPLETION: &str = include_str!("completion.zsh");
+
 /// GitHubのPRとActionsの状況を1画面で見る軽量TUI
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    args_conflicts_with_subcommands = true,
+    disable_help_subcommand = true
+)]
 struct Cli {
+    #[command(subcommand)]
+    action: Option<Action>,
+
     /// 最初に開くリポジトリ（owner/name）。登録していなくても開ける
     #[arg(value_name = "REPOSITORY", value_parser = repository)]
     repository: Option<String>,
@@ -53,6 +62,17 @@ struct Cli {
     /// 更新間隔（秒、15以上）。実行中のものがある間は15秒
     #[arg(short, long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(15..))]
     interval: u64,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// シェルの補完スクリプトを出力する
+    Completion { shell: Shell },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Shell {
+    Zsh,
 }
 
 fn repository(text: &str) -> Result<String, &'static str> {
@@ -72,6 +92,11 @@ enum Event {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Action::Completion { shell }) = cli.action {
+        let Shell::Zsh = shell;
+        print!("{ZSH_COMPLETION}");
+        return Ok(());
+    }
     if !stdout().is_terminal() {
         bail!("mkgh must run in a terminal");
     }
@@ -187,4 +212,26 @@ fn token() -> Result<String> {
         bail!(HINT);
     }
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn completion_covers_every_option_and_command() {
+        let mut command = Cli::command();
+        command.build();
+        for option in command.get_opts() {
+            let (short, long) = (option.get_short().unwrap(), option.get_long().unwrap());
+            assert!(ZSH_COMPLETION.contains(&format!("{{-{short}")), "{short}");
+            assert!(ZSH_COMPLETION.contains(&format!(",--{long}")), "{long}");
+        }
+        for action in command.get_subcommands() {
+            let entry = format!("'{}:", action.get_name());
+            assert!(ZSH_COMPLETION.contains(&entry), "{entry}");
+        }
+    }
 }
