@@ -60,6 +60,14 @@ mkgh owner/name # そのリポジトリのPRとActionsを開いて始める
 | `-V, --version` | 版を表示する |
 | `-h, --help` | オプションの一覧を表示する |
 
+### 補完（zsh）
+
+`.zshrc`の`compinit`より後に、次の行を加える。オプションと、登録したリポジトリの名前を`Tab`で補完できる。
+
+```sh
+source <(mkgh completion zsh)
+```
+
 ### 認証
 
 環境変数の`GH_TOKEN`、`GITHUB_TOKEN`、[GitHub CLI](https://cli.github.com/)のログインの順に使う。トークンは保存しない。
