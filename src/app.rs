@@ -7,6 +7,7 @@ use crate::{
     github::RepoList,
     model::{Candidate, PullRequest, Repo, Run, Target},
     page::Page,
+    time,
 };
 
 const PAGE: isize = 10;
@@ -54,6 +55,8 @@ pub struct App {
     pub filters: [String; 3],
     pub is_typing: bool,
     pub is_help_open: bool,
+    /// CDまで完了したマージ済みPRも一覧に出す
+    pub shows_completed: bool,
     /// 開いている詳細画面。末尾が表示中のもの
     pub pages: Vec<Page>,
     pub finder: Option<Finder>,
@@ -95,6 +98,7 @@ impl App {
             filters: Default::default(),
             is_typing: false,
             is_help_open: false,
+            shows_completed: false,
             pages: Vec::new(),
             failure: None,
             notice: None,
@@ -140,6 +144,22 @@ impl App {
         self.repos.as_ref()?.iter().find(|repo| repo.name == *name)
     }
 
+    /// CDまで完了したので隠せるPR。見ている途中で消えないよう、選択中のものは除く
+    fn is_done(&self, pull: &PullRequest) -> bool {
+        let runs = self
+            .repo
+            .clone()
+            .and_then(|repo| self.runs.get(&(repo, None)));
+        Some(pull.key.number) != self.pull
+            && pull.is_completed(runs.map_or(&[], Vec::as_slice), time::now())
+    }
+
+    pub fn completed_count(&self) -> usize {
+        let pulls = self.repo.as_ref().and_then(|repo| self.pulls.get(repo));
+        let pulls = pulls.into_iter().flatten();
+        pulls.filter(|pull| self.is_done(pull)).count()
+    }
+
     /// 自分のPR、自分へのレビュー依頼、その他、マージ済みの順。それぞれの中は新しい順
     pub fn visible_pulls(&self) -> Option<Vec<&PullRequest>> {
         let filter = self.filter(Panel::Pulls);
@@ -147,6 +167,7 @@ impl App {
             .pulls
             .get(self.repo.as_ref()?)?
             .iter()
+            .filter(|pull| self.shows_completed || !self.is_done(pull))
             .filter(|pull| {
                 let number = format!("#{}", pull.key.number);
                 matches(
@@ -383,6 +404,7 @@ impl App {
             KeyCode::Char('[') => self.switch_repo(-1),
             KeyCode::Char(']') => self.switch_repo(1),
             KeyCode::Backspace => self.select_pull(None),
+            KeyCode::Char('m') => self.shows_completed = !self.shows_completed,
             _ => {}
         }
         None
@@ -711,7 +733,7 @@ mod tests {
         }));
         let pulls = vec![
             pull(1, false, None),
-            pull(2, false, Some(10)),
+            pull(2, false, Some(time::now())),
             pull(3, false, None),
             pull(4, true, None),
         ];
@@ -733,6 +755,25 @@ mod tests {
         let pulls = app.visible_pulls().unwrap();
         let numbers: Vec<_> = pulls.iter().map(|pull| pull.key.number).collect();
         assert_eq!(numbers, [4, 3, 1, 2]);
+    }
+
+    #[test]
+    fn completed_pulls_are_hidden_unless_asked_or_selected() {
+        let numbers = |app: &App| -> Vec<_> {
+            let pulls = app.visible_pulls().unwrap();
+            pulls.iter().map(|pull| pull.key.number).collect()
+        };
+        let mut app = app();
+        press(&mut app, &[KeyCode::Enter]);
+        let pulls = vec![pull(1, false, None), pull(2, false, Some(10))];
+        app.on_update(Update::Pulls("me/a".into(), pulls));
+        assert_eq!((numbers(&app), app.completed_count()), (vec![1], 1));
+        press(&mut app, &[KeyCode::Char('m')]);
+        assert_eq!(numbers(&app), [1, 2]);
+        press(&mut app, &[KeyCode::End, KeyCode::Char('m')]);
+        assert_eq!((app.pull, numbers(&app)), (Some(2), vec![1, 2]));
+        press(&mut app, &[KeyCode::Backspace]);
+        assert_eq!(numbers(&app), [1]);
     }
 
     #[test]

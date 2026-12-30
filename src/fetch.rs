@@ -16,8 +16,6 @@ const SETTLE_TIME: Duration = Duration::from_millis(250);
 
 /// 入力が落ち着くまで検索しないための待ち時間
 const TYPING_TIME: Duration = Duration::from_millis(400);
-/// マージ直後は、CDが始まるのを見逃さないよう、実行がなくても短い間隔で更新する
-const AFTER_MERGE_SECS: i64 = 10 * 60;
 
 /// 画面に表示中の範囲。これだけを定期的に取得する
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,7 +254,7 @@ impl<F: Fn(Update)> Fetcher<F> {
 
 fn is_just_merged(pull: &PullKey) -> bool {
     let merge = pull.merge.as_ref();
-    merge.is_some_and(|merge| time::now() - merge.at < AFTER_MERGE_SECS)
+    merge.is_some_and(|merge| merge.is_recent(time::now()))
 }
 
 fn is_active(detail: &Detail) -> bool {

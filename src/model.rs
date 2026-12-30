@@ -118,6 +118,22 @@ impl PullRequest {
         let merge = self.key.merge.as_ref();
         merge.map_or(self.updated_at, |merge| merge.at)
     }
+
+    /// マージ後のCDまで終わり、追う必要がなくなったか。`runs`はリポジトリの最近の実行。
+    /// 失敗・中止・承認待ちのものがあれば、終わったとみなさない
+    pub fn is_completed(&self, runs: &[Run], now: i64) -> bool {
+        // マージの直後は、CDがまだ始まっていないことがある
+        let is_settled = self
+            .key
+            .merge
+            .as_ref()
+            .is_some_and(|merge| !merge.is_recent(now));
+        // `pull_request`の`closed`で起動した実行は、マージコミットのチェックに含まれない
+        let mut owned = runs.iter().filter(|run| self.key.owns(run));
+        is_settled
+            && self.checks.failed + self.checks.active == 0
+            && owned.all(|run| matches!(run.status, Status::Success | Status::Skipped))
+    }
 }
 
 /// PRと実行を紐付けるための情報
@@ -136,6 +152,13 @@ pub struct PullKey {
 pub struct Merge {
     pub sha: String,
     pub at: i64,
+}
+
+impl Merge {
+    /// マージで起動する実行が、これから増えるかもしれないか
+    pub fn is_recent(&self, now: i64) -> bool {
+        now - self.at < 10 * 60
+    }
 }
 
 impl PullKey {
@@ -377,5 +400,49 @@ mod tests {
         checks.add(Status::Failure, 1);
         assert_eq!(checks.status(), Some(Status::Failure));
         assert_eq!(checks.total(), 4);
+    }
+
+    #[test]
+    fn merged_pull_is_completed_after_every_run_succeeds() {
+        const NOW: i64 = 10_000;
+        let pull = |merged_at: i64, checks: Checks| PullRequest {
+            key: PullKey {
+                number: 1,
+                branch: "topic".into(),
+                head_repo: Some("me/a".into()),
+                head_sha: "head".into(),
+                created_at: 0,
+                merge: Some(Merge {
+                    sha: "merge".into(),
+                    at: merged_at,
+                }),
+            },
+            title: String::new(),
+            url: String::new(),
+            author: String::new(),
+            is_mine: true,
+            is_draft: false,
+            is_conflicting: false,
+            review: None,
+            checks,
+            updated_at: 0,
+        };
+        let checks = |status| {
+            let mut checks = Checks::default();
+            checks.add(status, 1);
+            checks
+        };
+        let done = pull(100, checks(Status::Success));
+        assert!(done.is_completed(&[], NOW));
+        assert!(pull(100, Checks::default()).is_completed(&[], NOW));
+        assert!(!pull(NOW - 60, checks(Status::Success)).is_completed(&[], NOW));
+        for status in [Status::Failure, Status::Running, Status::Waiting] {
+            assert!(!pull(100, checks(status)).is_completed(&[], NOW));
+            let closed = Run {
+                status,
+                ..run("topic", "me/a", "head", 101)
+            };
+            assert!(!done.is_completed(&[closed], NOW));
+        }
     }
 }

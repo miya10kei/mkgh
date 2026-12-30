@@ -29,7 +29,7 @@ const TALL_HEIGHT: u16 = 28;
 /// これより狭い一覧は、高さがあれば1件を2行で表示する
 const TWO_LINE_WIDTH: u16 = 70;
 const TWO_LINE_HEIGHT: u16 = 11;
-const HELP: [(&str, &str); 20] = [
+const HELP: [(&str, &str); 21] = [
     ("↑↓ jk, g G", "移動"),
     ("PgUp PgDn", "10行ずつ移動（詳細では画面のスクロール）"),
     ("Enter →", "リポジトリや詳細を開く、項目の開閉"),
@@ -37,6 +37,7 @@ const HELP: [(&str, &str); 20] = [
     ("[ ]", "前後のリポジトリへ切り替え"),
     ("Tab", "PRとActionsの切り替え"),
     ("Backspace", "PRの選択を解除して、全実行を表示"),
+    ("m", "CDまで完了したマージ済みPRの表示を切り替え"),
     ("/", "絞り込み"),
     ("a", "リポジトリを探して登録"),
     ("D", "リポジトリの登録を解除"),
@@ -299,7 +300,17 @@ fn draw_pulls(frame: &mut Frame, app: &App, area: Rect) {
     let merged = pulls.iter().flatten();
     let merged = merged.filter(|pull| pull.key.merge.is_some()).count();
     let open = pulls.as_ref().map(|pulls| pulls.len() - merged);
-    let suffix = (merged > 0).then(|| format!("+{merged} merged ").fg(MUTED));
+    let hidden = if app.shows_completed {
+        0
+    } else {
+        app.completed_count()
+    };
+    let suffix = match (merged, hidden) {
+        (0, 0) => None,
+        (_, 0) => Some(format!("+{merged} merged ")),
+        (_, _) => Some(format!("+{merged} merged (完了{hidden}件はm) ")),
+    };
+    let suffix = suffix.map(|suffix| suffix.fg(MUTED));
     let block = panel(app, Panel::Pulls, "Pull requests", open, suffix);
     let Some(pulls) = pulls else {
         draw_message(frame, block, area, pending(app));
